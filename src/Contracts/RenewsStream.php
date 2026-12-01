@@ -27,6 +27,9 @@ interface RenewsStream
      * turn whose entry is already gone is not brought back.
      *
      * @return bool whether the turn was still streaming (and so was renewed)
+     *
+     * A store error is thrown, not answered with false: false means the turn no longer
+     * streams, and a reader must not give a turn up because its store hiccupped.
      */
     public function renew(string $requestId): bool;
 }
