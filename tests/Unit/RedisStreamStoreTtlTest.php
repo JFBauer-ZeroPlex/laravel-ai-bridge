@@ -327,3 +327,64 @@ test('an event whose append succeeded is not appended again when a later command
     expect(array_map(fn (array $e) => $e['data']['content'], $store->range('req-dup')))->toBe(['a', 'b'])
         ->and($handler->hasUnstored())->toBeFalse();
 });
+
+/*
+| A turn can stay alive on its machine with nothing to write: an answered turn whose
+| background command still runs sends no frames. Its entry expired an hour after the
+| last event, the reader's liveness check then read not_found, and the chat gave up
+| on a turn the machine still ran (and refused the next message for it).
+*/
+
+test('renew keeps a quiet running turn past ttl_streaming', function () {
+    $redis = new ClockedRedis;
+    $store = clocked_store($redis);
+
+    $store->start('req-bg', ['connection_id' => 7]);
+    $store->putValue('req-bg', 'k', ['a' => 1]);
+    $redis->now = 600;
+    $store->appendEvent('req-bg', 'block_delta', []);
+
+    // The reader confirms the machine still runs it, every so often, for two hours.
+    for ($minute = 30; $minute <= 150; $minute += 30) {
+        $redis->now = 600 + $minute * 60;
+        expect($store->renew('req-bg'))->toBeTrue();
+    }
+
+    $redis->now = 600 + 150 * 60 + 3599;
+    $status = $store->status('req-bg');
+
+    // MUTATION: make renew() a no-op and this reads not_found.
+    expect($status['status'])->toBe('streaming')
+        ->and($status['metadata']['connection_id'] ?? null)->toBe(7)
+        ->and($status['event_count'])->toBe(1)
+        ->and($store->getValue('req-bg', 'k'))->toBe(['a' => 1]);
+});
+
+test('renew does not stretch a finished turn, nor bring back one already gone', function () {
+    $redis = new ClockedRedis;
+    $store = clocked_store($redis);
+
+    $store->start('req-fin', []);
+    $store->complete('req-fin', 'completed');
+
+    expect($store->renew('req-fin'))->toBeFalse();
+    $redis->now = 1800;
+    expect($store->status('req-fin')['status'])->toBe('not_found');
+
+    $store->start('req-old', []);
+    $redis->now += 3600;
+
+    expect($store->renew('req-old'))->toBeFalse()
+        ->and($store->status('req-old')['status'])->toBe('not_found');
+});
+
+test('the array driver answers renew by whether the turn still streams', function () {
+    $store = new \Tetrix\AiBridge\Streaming\Drivers\ArrayStreamStore;
+
+    $store->start('a', []);
+    expect($store->renew('a'))->toBeTrue();
+
+    $store->complete('a', 'cancelled');
+    expect($store->renew('a'))->toBeFalse()
+        ->and($store->renew('never'))->toBeFalse();
+});
