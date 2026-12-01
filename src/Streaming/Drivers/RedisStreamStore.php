@@ -92,12 +92,27 @@ final class RedisStreamStore implements StreamStoreContract, MergesStreamMetadat
             return false;
         }
 
-        $conn->expire($statusKey, $this->streamingTtl);
-        foreach (['events', 'meta', 'values'] as $part) {
+        $parts = ['status', 'events', 'meta', 'values'];
+        $renewed = (bool) $conn->expire($statusKey, $this->streamingTtl);
+        foreach (array_slice($parts, 1) as $part) {
             $conn->expire($this->key($requestId, $part), $this->streamingTtl);
         }
 
-        return true;
+        // The check and the renewal are separate commands, so the turn may have ended in
+        // between (CodeRabbit on #68). complete() rewrites the status first, so looking
+        // again after the renewal catches every interleaving: a turn that ended gets its
+        // short life back, and one whose status expired meanwhile is not called renewed.
+        // Plain commands rather than a Lua script, which would need the four keys in one
+        // hash slot on a Redis Cluster.
+        if ($conn->get($statusKey) !== 'streaming') {
+            foreach ($parts as $part) {
+                $conn->expire($this->key($requestId, $part), $this->completedTtl);
+            }
+
+            return false;
+        }
+
+        return $renewed;
     }
 
     public function putValue(string $requestId, string $key, array $value): void
